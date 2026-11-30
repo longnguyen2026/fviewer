@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Script: fviewer.sh (install-fviewer.sh)
-# Mô tả: Tự động nhận diện Linux Mint & Kubuntu, kiểm soát quyền cài đặt
-#        và tải đúng gói FViewer (.deb) tương thích cho từng hệ điều hành.
+# Mô tả: Tự động nhận diện Linux Mint & Kubuntu, kiểm soát quyền cài đặt,
+#        hỗ trợ gỡ bỏ bản cũ, cài mới gói FViewer (.deb) tương thích và
+#        làm mới toàn diện icon trên Menu + màn hình Desktop.
 # Tác giả: longnguyen2026
 # ==============================================================================
 
@@ -20,6 +21,7 @@ RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
+CYAN='\033[0;36m'
 NC='\033[0m'
 
 log_info()    { echo -e "${BLUE}[INFO]${NC} $1"; }
@@ -52,30 +54,26 @@ fi
 log_info "Hệ điều hành nhận diện: ${OS_TYPE^^} (ID=${DISTRO_ID})"
 
 # ==============================================================================
-# 1. Kiểm soát quyền cài đặt trên Linux Mint (Cho phép Kubuntu cài tự do)
+# 1. Kiểm soát quyền cài đặt/gỡ bỏ trên Linux Mint (Cho phép Kubuntu tự do)
 # ==============================================================================
+CURR_USER="$(whoami)"
+PREV_SUDO_USER="${SUDO_USER:-}"
+LOGIN_USER="$(logname 2>/dev/null || true)"
+
 if [ "$OS_TYPE" = "mint" ]; then
-    # Lấy user của shell hiện tại, user trước khi sudo, và user phiên gốc
-    CURR_USER="$(whoami)"
-    PREV_SUDO_USER="${SUDO_USER:-}"
-    LOGIN_USER="$(logname 2>/dev/null || true)"
     PARENT_USER="$(ps -o user= -p "$PPID" 2>/dev/null | tr -d ' ' || true)"
 
     if [ -n "${SSH_CONNECTION:-}" ]; then
-        # Trường hợp IT kết nối từ xa qua SSH: chỉ kiểm tra đúng phiên SSH này thuộc về 'it' (hoặc root)
         SSH_ORIGIN_USER="${PREV_SUDO_USER:-$CURR_USER}"
         if [ "$SSH_ORIGIN_USER" != "it" ] && [ "$SSH_ORIGIN_USER" != "root" ]; then
-            log_error "Từ chối cài đặt qua SSH: Tài khoản '${SSH_ORIGIN_USER}' không có quyền cài FViewer trên Linux Mint."
+            log_error "Từ chối thao tác qua SSH: Tài khoản '${SSH_ORIGIN_USER}' không có quyền quản lý FViewer trên Linux Mint."
             exit 1
         fi
         log_info "Phát hiện phiên quản trị SSH hợp lệ (${SSH_ORIGIN_USER}). Cho phép tiếp tục..."
     else
-        # Trường hợp thao tác trực tiếp tại máy Mint:
-        # Bắt buộc phiên đăng nhập gốc trên máy phải là 'it' (hoặc 'root' đăng nhập thẳng TTY)
         ACTIVE_SESSIONS="$(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $3}' | tr '\n' ' ')"
-
-        # Chặn nếu phát hiện bất kỳ dấu vết nào không phải 'it'/'root' (như nhanvien dùng su/sudo/Switch User)
         IS_ALLOWED=true
+
         for CHECK_U in "$CURR_USER" "$PREV_SUDO_USER" "$LOGIN_USER" "$PARENT_USER"; do
             [ -z "$CHECK_U" ] && continue
             if [ "$CHECK_U" != "it" ] && [ "$CHECK_U" != "root" ]; then
@@ -84,7 +82,6 @@ if [ "$OS_TYPE" = "mint" ]; then
             fi
         done
 
-        # Kiểm tra thêm các phiên desktop đang mở trên máy
         for SESS_U in $ACTIVE_SESSIONS; do
             if [ "$SESS_U" != "it" ] && [ "$SESS_U" != "root" ]; then
                 IS_ALLOWED=false
@@ -93,7 +90,7 @@ if [ "$OS_TYPE" = "mint" ]; then
         done
 
         if [ "$IS_ALLOWED" != true ]; then
-            log_error "Từ chối cài đặt: Trên Linux Mint chỉ cho phép tài khoản 'it' cài đặt FViewer."
+            log_error "Từ chối thao tác: Trên Linux Mint chỉ cho phép tài khoản 'it' cài đặt hoặc gỡ FViewer."
             log_info "Phát hiện phiên làm việc gốc không thuộc 'it' (không chấp nhận chuyển quyền qua 'su it' hoặc 'sudo')."
             log_info "Vui lòng đăng xuất (Log Out) hoàn toàn tài khoản hiện tại và đăng nhập trực tiếp bằng 'it'."
             exit 1
@@ -111,7 +108,142 @@ else
 fi
 
 # ==============================================================================
-# 3. Đảm bảo có curl hoặc wget
+# Hàm làm mới cache Desktop & Icon toàn diện (Menu + Màn hình Desktop)
+# ==============================================================================
+refresh_desktop_cache() {
+    # 1. Cập nhật database menu ứng dụng hệ thống
+    if command -v update-desktop-database &>/dev/null; then
+        $SUDO update-desktop-database -q /usr/share/applications || true
+    fi
+
+    # 2. Cập nhật GTK icon cache cho hicolor và các theme phổ biến trên Mint/Ubuntu
+    if command -v gtk-update-icon-cache &>/dev/null; then
+        $SUDO gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
+        for THEME_DIR in /usr/share/icons/Mint-Y* /usr/share/icons/Mint-X* /usr/share/icons/breeze*; do
+            [ -f "${THEME_DIR}/index.theme" ] && $SUDO gtk-update-icon-cache -f -t "$THEME_DIR" 2>/dev/null || true
+        done
+    fi
+
+    # 3. Cập nhật cache menu & icon của Kubuntu (KDE Plasma 6 / Plasma 5)
+    if [ "$OS_TYPE" = "kubuntu" ]; then
+        TARGET_KDE_USER="${LOGIN_USER:-${PREV_SUDO_USER:-$CURR_USER}}"
+        if [ -n "$TARGET_KDE_USER" ] && [ "$TARGET_KDE_USER" != "root" ]; then
+            KDE_UID=$(id -u "$TARGET_KDE_USER" 2>/dev/null || true)
+            if [ -n "$KDE_UID" ] && [ -S "/run/user/${KDE_UID}/bus" ]; then
+                if command -v kbuildsycoca6 &>/dev/null; then
+                    sudo -u "$TARGET_KDE_USER" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${KDE_UID}/bus" \
+                        kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+                elif command -v kbuildsycoca5 &>/dev/null; then
+                    sudo -u "$TARGET_KDE_USER" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${KDE_UID}/bus" \
+                        kbuildsycoca5 --noincremental >/dev/null 2>&1 || true
+                fi
+            fi
+        fi
+    fi
+
+    # 4. Làm mới phiên Cinnamon & trình quản lý màn hình Desktop (Nemo) trên Linux Mint
+    if [ "$OS_TYPE" = "mint" ] && [ -z "${SSH_CONNECTION:-}" ]; then
+        TARGET_UI_USER="${LOGIN_USER:-${PREV_SUDO_USER:-$CURR_USER}}"
+        if [ -n "$TARGET_UI_USER" ] && [ "$TARGET_UI_USER" != "root" ]; then
+            TARGET_UID=$(id -u "$TARGET_UI_USER" 2>/dev/null || true)
+            if [ -n "$TARGET_UID" ] && [ -S "/run/user/${TARGET_UID}/bus" ]; then
+                # Reload theme/icon của Menu Cinnamon
+                sudo -u "$TARGET_UI_USER" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${TARGET_UID}/bus" \
+                    gdbus call --session --dest org.Cinnamon --object-path /org/Cinnamon \
+                    --method org.Cinnamon.Eval "Main.themeManager._changeTheme();" >/dev/null 2>&1 || true
+
+                # Đồng bộ lại shortcut ngoài màn hình Desktop (nếu có) và cấp quyền tin cậy (trusted)
+                USER_HOME=$(getent passwd "$TARGET_UI_USER" | cut -d: -f6)
+                SYS_DESKTOP=$(ls /usr/share/applications/*fviewer*.desktop /usr/share/applications/*linuxviewer*.desktop 2>/dev/null | head -n 1 || true)
+                if [ -n "$USER_HOME" ] && [ -d "${USER_HOME}/Desktop" ]; then
+                    for DESK_SHORTCUT in "${USER_HOME}/Desktop/"*fviewer*.desktop "${USER_HOME}/Desktop/"*linuxviewer*.desktop; do
+                        [ -f "$DESK_SHORTCUT" ] || continue
+                        if [ -n "$SYS_DESKTOP" ]; then
+                            cp -f "$SYS_DESKTOP" "$DESK_SHORTCUT"
+                            chown "${TARGET_UI_USER}:${TARGET_UI_USER}" "$DESK_SHORTCUT"
+                            chmod +x "$DESK_SHORTCUT"
+                            sudo -u "$TARGET_UI_USER" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${TARGET_UID}/bus" \
+                                gio set "$DESK_SHORTCUT" metadata::trusted true 2>/dev/null || true
+                        fi
+                    done
+                fi
+            fi
+        fi
+    fi
+}
+
+# ==============================================================================
+# 3. Kiểm tra nếu FViewer đã cài đặt -> Cho phép chọn gỡ bỏ và cài mới
+# ==============================================================================
+IS_INSTALLED=false
+INSTALLED_VER=""
+
+if dpkg-query -W -f='${Status}' fviewer 2>/dev/null | grep -q "install ok installed"; then
+    IS_INSTALLED=true
+    INSTALLED_VER=$(dpkg-query -W -f='${Version}' fviewer 2>/dev/null || echo "không rõ")
+elif command -v fviewer &>/dev/null || [ -f /usr/local/bin/fviewer ] || [ -f /usr/bin/fviewer ]; then
+    IS_INSTALLED=true
+    INSTALLED_VER="bản cài thủ công"
+fi
+
+if [ "$IS_INSTALLED" = true ]; then
+    echo ""
+    log_warn "Hệ thống đang cài đặt sẵn FViewer (Phiên bản: ${INSTALLED_VER})."
+    echo -e "  ${CYAN}[1]${NC} Gỡ bỏ FViewer hiện tại"
+    echo -e "  ${CYAN}[0]${NC} Thoát (Giữ nguyên bản hiện tại)"
+
+    if [ -r /dev/tty ]; then
+        read -rp "Nhập lựa chọn của bạn [1/0]: " CHOICE_REMOVE </dev/tty
+    else
+        read -rp "Nhập lựa chọn của bạn [1/0]: " CHOICE_REMOVE
+    fi
+
+    if [ "${CHOICE_REMOVE:-}" != "1" ]; then
+        log_info "Đã hủy thao tác. Giữ nguyên FViewer trên hệ thống."
+        exit 0
+    fi
+
+    log_info "Đang dừng các tiến trình FViewer đang chạy (nếu có)..."
+    $SUDO pkill -f fviewer 2>/dev/null || true
+
+    log_info "Đang gỡ bỏ FViewer khỏi hệ thống..."
+    if dpkg-query -W -f='${Status}' fviewer 2>/dev/null | grep -q "install ok"; then
+        $SUDO apt-get purge -y fviewer || $SUDO dpkg --purge fviewer || true
+        $SUDO apt-get autoremove -y >/dev/null 2>&1 || true
+    fi
+
+    # Dọn dẹp các file thủ công còn sót lại
+    $SUDO rm -f /usr/local/bin/fviewer /usr/bin/fviewer \
+                 /usr/share/applications/fviewer.desktop \
+                 /usr/share/applications/io.github.linuxviewer.desktop \
+                 /usr/share/pixmaps/*fviewer* \
+                 /usr/share/pixmaps/*linuxviewer* 2>/dev/null || true
+
+    refresh_desktop_cache
+    log_success "Đã gỡ bỏ hoàn toàn FViewer khỏi hệ thống!"
+
+    echo ""
+    echo -e "Bạn có muốn tiến hành cài mới FViewer ngay bây giờ không?"
+    echo -e "  ${CYAN}[1]${NC} Cài mới FViewer"
+    echo -e "  ${CYAN}[0]${NC} Thoát (Không cài lại)"
+
+    if [ -r /dev/tty ]; then
+        read -rp "Nhập lựa chọn của bạn [1/0]: " CHOICE_INSTALL </dev/tty
+    else
+        read -rp "Nhập lựa chọn của bạn [1/0]: " CHOICE_INSTALL
+    fi
+
+    if [ "${CHOICE_INSTALL:-}" != "1" ]; then
+        log_info "Hoàn tất gỡ bỏ. Kết thúc script."
+        exit 0
+    fi
+
+    echo ""
+    log_info "Tiếp tục chuyển sang bước tải và cài mới FViewer..."
+fi
+
+# ==============================================================================
+# 4. Đảm bảo có curl hoặc wget
 # ==============================================================================
 if ! command -v curl &>/dev/null && ! command -v wget &>/dev/null; then
     log_info "Đang cài đặt curl..."
@@ -120,7 +252,7 @@ if ! command -v curl &>/dev/null && ! command -v wget &>/dev/null; then
 fi
 
 # ==============================================================================
-# 4. Chọn URL và tải gói FViewer .deb tương ứng với từng Distro
+# 5. Chọn URL và tải gói FViewer .deb tương ứng với từng Distro
 # ==============================================================================
 download_file() {
     local url="$1"
@@ -133,7 +265,6 @@ download_file() {
 }
 
 if [ -n "${FVIEWER_URL:-}" ]; then
-    # Nếu người dùng chủ động truyền biến FVIEWER_URL thì ưu tiên dùng luôn
     TARGET_URL="$FVIEWER_URL"
     log_info "Sử dụng URL tùy chỉnh: ${TARGET_URL}"
     download_file "$TARGET_URL" "$TEMP_DEB"
@@ -154,7 +285,7 @@ if [ ! -s "${TEMP_DEB}" ]; then
 fi
 
 # ==============================================================================
-# 5. Xử lý PPA không tương thích và cập nhật danh sách gói APT
+# 6. Xử lý PPA không tương thích và cập nhật danh sách gói APT
 # ==============================================================================
 REFIND_PPA="ppa:rodsmith/refind"
 REFIND_PATTERN="ppa.launchpadcontent.net/rodsmith/refind"
@@ -205,7 +336,7 @@ if ! $SUDO apt-get update -y; then
 fi
 
 # ==============================================================================
-# 6. Cài đặt gói FViewer và kiểm tra trạng thái
+# 7. Cài đặt gói FViewer và kiểm tra trạng thái
 # ==============================================================================
 log_info "Đang cài đặt FViewer vào hệ thống..."
 if ! $SUDO apt-get install -y "${TEMP_DEB}"; then
@@ -223,21 +354,10 @@ if ! dpkg-query -W -f='${Status}' fviewer 2>/dev/null | grep -q "install ok inst
 fi
 
 # ==============================================================================
-# 7. Làm mới cache ứng dụng, icon theme (Mint/Cinnamon & Kubuntu) & dọn dẹp
+# 8. Chép icon dự phòng vào pixmaps, làm mới cache Menu/Desktop & dọn dẹp
 # ==============================================================================
 log_info "Làm mới cơ sở dữ liệu desktop entry và icon cache..."
 
-# 1. Cập nhật database menu ứng dụng
-if command -v update-desktop-database &>/dev/null; then
-    $SUDO update-desktop-database -q /usr/share/applications || true
-fi
-
-# 2. Bắt buộc cập nhật GTK icon cache cho hicolor (khắc phục lỗi icon răng cưa trên Linux Mint)
-if command -v gtk-update-icon-cache &>/dev/null; then
-    $SUDO gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
-fi
-
-# 3. Đảm bảo có bản sao icon trong /usr/share/pixmaps để Cinnamon/XFCE/MATE luôn nhận diện được
 DESKTOP_FILE=$(ls /usr/share/applications/*fviewer*.desktop /usr/share/applications/*linuxviewer*.desktop 2>/dev/null | head -n 1 || true)
 if [ -n "$DESKTOP_FILE" ]; then
     ICON_NAME=$(grep -E '^Icon=' "$DESKTOP_FILE" | head -n 1 | cut -d'=' -f2 | tr -d '[:space:]')
@@ -250,19 +370,7 @@ if [ -n "$DESKTOP_FILE" ]; then
     fi
 fi
 
-# 4. Làm mới cache icon của phiên Cinnamon đang chạy (nếu đang thao tác trực tiếp trên Mint)
-if [ "$OS_TYPE" = "mint" ] && [ -z "${SSH_CONNECTION:-}" ]; then
-    TARGET_UI_USER="${LOGIN_USER:-$CURR_USER}"
-    if [ -n "$TARGET_UI_USER" ] && [ "$TARGET_UI_USER" != "root" ]; then
-        TARGET_UID=$(id -u "$TARGET_UI_USER" 2>/dev/null || true)
-        if [ -n "$TARGET_UID" ] && [ -S "/run/user/${TARGET_UID}/bus" ]; then
-            sudo -u "$TARGET_UI_USER" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${TARGET_UID}/bus" \
-                gdbus call --session --dest org.Cinnamon --object-path /org/Cinnamon \
-                --method org.Cinnamon.Eval "Main.themeManager._changeTheme();" >/dev/null 2>&1 || true
-        fi
-    fi
-fi
+refresh_desktop_cache
 
 rm -f "${TEMP_DEB}"
 log_success "FViewer đã được cài đặt thành công trên ${OS_TYPE^^}!"
-
