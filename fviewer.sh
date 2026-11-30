@@ -1,67 +1,108 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Script: fviewer.sh (install-fviewer.sh)
-# Mô tả: Tự động tải và cài đặt FViewer (.deb) cho Linux Mint và Kubuntu
-#        Hạn chế cài đặt trên Linux Mint đối với tài khoản 'nhanvien'
+# Mô tả: Tự động nhận diện Linux Mint & Kubuntu, kiểm soát quyền cài đặt
+#        và tải đúng gói FViewer (.deb) tương thích cho từng hệ điều hành.
 # Tác giả: longnguyen2026
 # ==============================================================================
 
 set -euo pipefail
 
-# URL tải file .deb (Mặc định lấy từ GitHub Releases, có thể ghi đè bằng biến môi trường)
-FVIEWER_URL="${FVIEWER_URL:-https://github.com/longnguyen2026/fviewer/releases/latest/download/fviewer_0.1.1_amd64.deb}"
+# Cấu hình URL mặc định cho từng hệ điều hành (có thể ghi đè qua biến môi trường)
+BASE_RELEASE_URL="https://github.com/longnguyen2026/fviewer/releases/latest/download"
+FVIEWER_URL_KUBUNTU="${FVIEWER_URL_KUBUNTU:-${BASE_RELEASE_URL}/fviewer_0.1.1_amd64.deb}"
+FVIEWER_URL_MINT="${FVIEWER_URL_MINT:-${BASE_RELEASE_URL}/fviewer_0.1.1_mint_amd64.deb}"
+
 TEMP_DEB="/tmp/fviewer_latest_amd64.deb"
 
 # Màu hiển thị terminal
 RED='\033[0;31m'
 GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m'
 
-log_info() {
-    echo -e "${BLUE}[INFO]${NC} $1"
-}
-
-log_success() {
-    echo -e "${GREEN}[OK]${NC} $1"
-}
-
-log_error() {
-    echo -e "${RED}[ERROR]${NC} $1" >&2
-}
+log_info()    { echo -e "${BLUE}[INFO]${NC} $1"; }
+log_warn()    { echo -e "${YELLOW}[WARN]${NC} $1"; }
+log_success() { echo -e "${GREEN}[OK]${NC} $1"; }
+log_error()   { echo -e "${RED}[ERROR]${NC} $1" >&2; }
 
 # ==============================================================================
-# 0. Kiểm tra điều kiện Hệ điều hành & Truy vết User gốc (Chặn cả su / sudo)
+# 0. Nhận diện chính xác hệ điều hành (Linux Mint vs Kubuntu)
 # ==============================================================================
+OS_TYPE="unknown"
 DISTRO_ID=""
+DISTRO_NAME=""
+VARIANT_ID=""
+
 if [ -f /etc/os-release ]; then
-    DISTRO_ID=$(grep -E '^ID=' /etc/os-release | cut -d'=' -f2 | tr -d '"' | tr '[:upper:]' '[:lower:]')
+    DISTRO_ID=$(grep -E '^ID=' /etc/os-release | cut -d'=' -f2 | tr -d '"' | tr '[:upper:]' '[:lower:]' || true)
+    DISTRO_NAME=$(grep -E '^NAME=' /etc/os-release | cut -d'=' -f2 | tr -d '"' | tr '[:upper:]' '[:lower:]' || true)
+    VARIANT_ID=$(grep -E '^VARIANT_ID=' /etc/os-release | cut -d'=' -f2 | tr -d '"' | tr '[:upper:]' '[:lower:]' || true)
 fi
 
 if [ "$DISTRO_ID" = "linuxmint" ]; then
-    # 1. Lấy user từ phiên đăng nhập gốc của terminal (không bị thay đổi bởi su/sudo)
-    LOGIN_USER="$(logname 2>/dev/null || true)"
+    OS_TYPE="mint"
+elif [ "$DISTRO_ID" = "ubuntu" ] && { [[ "$DISTRO_NAME" == *"kubuntu"* ]] || [ "$VARIANT_ID" = "kubuntu" ] || command -v plasmashell &>/dev/null; }; then
+    OS_TYPE="kubuntu"
+else
+    OS_TYPE="${DISTRO_ID:-linux}"
+fi
 
-    # 2. Lấy user đang giữ quyền sudo trước đó (nếu có)
+log_info "Hệ điều hành nhận diện: ${OS_TYPE^^} (ID=${DISTRO_ID})"
+
+# ==============================================================================
+# 1. Kiểm soát quyền cài đặt trên Linux Mint (Cho phép Kubuntu cài tự do)
+# ==============================================================================
+if [ "$OS_TYPE" = "mint" ]; then
+    # Lấy user của shell hiện tại, user trước khi sudo, và user phiên gốc
+    CURR_USER="$(whoami)"
     PREV_SUDO_USER="${SUDO_USER:-}"
+    LOGIN_USER="$(logname 2>/dev/null || true)"
+    PARENT_USER="$(ps -o user= -p "$PPID" 2>/dev/null | tr -d ' ' || true)"
 
-    # 3. Lấy danh sách user đang có phiên đăng nhập hoạt động (kể cả phiên desktop nền)
-    ACTIVE_SESSIONS="$(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $3}' | tr '\n' ' ')"
+    if [ -n "${SSH_CONNECTION:-}" ]; then
+        # Trường hợp IT kết nối từ xa qua SSH: chỉ kiểm tra đúng phiên SSH này thuộc về 'it' (hoặc root)
+        SSH_ORIGIN_USER="${PREV_SUDO_USER:-$CURR_USER}"
+        if [ "$SSH_ORIGIN_USER" != "it" ] && [ "$SSH_ORIGIN_USER" != "root" ]; then
+            log_error "Từ chối cài đặt qua SSH: Tài khoản '${SSH_ORIGIN_USER}' không có quyền cài FViewer trên Linux Mint."
+            exit 1
+        fi
+        log_info "Phát hiện phiên quản trị SSH hợp lệ (${SSH_ORIGIN_USER}). Cho phép tiếp tục..."
+    else
+        # Trường hợp thao tác trực tiếp tại máy Mint:
+        # Bắt buộc phiên đăng nhập gốc trên máy phải là 'it' (hoặc 'root' đăng nhập thẳng TTY)
+        ACTIVE_SESSIONS="$(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $3}' | tr '\n' ' ')"
 
-    # Chặn nếu phát hiện bất kỳ dấu vết nào của 'nhanvien' trên Linux Mint
-    if [ "$LOGIN_USER" = "nhanvien" ] \
-       || [ "$PREV_SUDO_USER" = "nhanvien" ] \
-       || [ "$(whoami)" = "nhanvien" ] \
-       || [[ " $ACTIVE_SESSIONS " == *" nhanvien "* ]]; then
-        log_error "Từ chối cài đặt: Tài khoản 'nhanvien' không được phép cài đặt FViewer trên Linux Mint."
-        log_info "Hệ thống phát hiện phiên làm việc gốc thuộc 'nhanvien' (kể cả khi chuyển qua 'su it' hoặc 'sudo')."
-        log_info "Vui lòng đăng xuất (Log Out) hoàn toàn khỏi 'nhanvien' và đăng nhập trực tiếp bằng tài khoản 'it'."
-        exit 1
+        # Chặn nếu phát hiện bất kỳ dấu vết nào không phải 'it'/'root' (như nhanvien dùng su/sudo/Switch User)
+        IS_ALLOWED=true
+        for CHECK_U in "$CURR_USER" "$PREV_SUDO_USER" "$LOGIN_USER" "$PARENT_USER"; do
+            [ -z "$CHECK_U" ] && continue
+            if [ "$CHECK_U" != "it" ] && [ "$CHECK_U" != "root" ]; then
+                IS_ALLOWED=false
+                break
+            fi
+        done
+
+        # Kiểm tra thêm các phiên desktop đang mở trên máy
+        for SESS_U in $ACTIVE_SESSIONS; do
+            if [ "$SESS_U" != "it" ] && [ "$SESS_U" != "root" ]; then
+                IS_ALLOWED=false
+                break
+            fi
+        done
+
+        if [ "$IS_ALLOWED" != true ]; then
+            log_error "Từ chối cài đặt: Trên Linux Mint chỉ cho phép tài khoản 'it' cài đặt FViewer."
+            log_info "Phát hiện phiên làm việc gốc không thuộc 'it' (không chấp nhận chuyển quyền qua 'su it' hoặc 'sudo')."
+            log_info "Vui lòng đăng xuất (Log Out) hoàn toàn tài khoản hiện tại và đăng nhập trực tiếp bằng 'it'."
+            exit 1
+        fi
     fi
 fi
 
 # ==============================================================================
-# 1. Kiểm tra quyền thực thi (root hoặc sudo)
+# 2. Kiểm tra quyền thực thi (root hoặc sudo)
 # ==============================================================================
 if [ "$(id -u)" -ne 0 ]; then
     SUDO="sudo"
@@ -69,10 +110,8 @@ else
     SUDO=""
 fi
 
-log_info "Bắt đầu quá trình triển khai FViewer cho hệ thống..."
-
 # ==============================================================================
-# 2. Đảm bảo có curl hoặc wget
+# 3. Đảm bảo có curl hoặc wget
 # ==============================================================================
 if ! command -v curl &>/dev/null && ! command -v wget &>/dev/null; then
     log_info "Đang cài đặt curl..."
@@ -81,13 +120,32 @@ if ! command -v curl &>/dev/null && ! command -v wget &>/dev/null; then
 fi
 
 # ==============================================================================
-# 3. Tải gói fviewer .deb
+# 4. Chọn URL và tải gói FViewer .deb tương ứng với từng Distro
 # ==============================================================================
-log_info "Đang tải FViewer từ: ${FVIEWER_URL}"
-if command -v curl &>/dev/null; then
-    curl -fL --progress-bar "${FVIEWER_URL}" -o "${TEMP_DEB}"
+download_file() {
+    local url="$1"
+    local out="$2"
+    if command -v curl &>/dev/null; then
+        curl -fL --progress-bar "$url" -o "$out"
+    else
+        wget --show-progress -qO "$out" "$url"
+    fi
+}
+
+if [ -n "${FVIEWER_URL:-}" ]; then
+    # Nếu người dùng chủ động truyền biến FVIEWER_URL thì ưu tiên dùng luôn
+    TARGET_URL="$FVIEWER_URL"
+    log_info "Sử dụng URL tùy chỉnh: ${TARGET_URL}"
+    download_file "$TARGET_URL" "$TEMP_DEB"
+elif [ "$OS_TYPE" = "mint" ]; then
+    log_info "Đang tải gói FViewer tối ưu cho Linux Mint: ${FVIEWER_URL_MINT}"
+    if ! download_file "$FVIEWER_URL_MINT" "$TEMP_DEB" 2>/dev/null; then
+        log_warn "Chưa tìm thấy bản tách riêng cho Mint, chuyển sang dùng gói chuẩn: ${FVIEWER_URL_KUBUNTU}"
+        download_file "$FVIEWER_URL_KUBUNTU" "$TEMP_DEB"
+    fi
 else
-    wget --show-progress -qO "${TEMP_DEB}" "${FVIEWER_URL}"
+    log_info "Đang tải gói FViewer cho ${OS_TYPE^^}: ${FVIEWER_URL_KUBUNTU}"
+    download_file "$FVIEWER_URL_KUBUNTU" "$TEMP_DEB"
 fi
 
 if [ ! -s "${TEMP_DEB}" ]; then
@@ -96,16 +154,13 @@ if [ ! -s "${TEMP_DEB}" ]; then
 fi
 
 # ==============================================================================
-# 4. Xử lý PPA không tương thích và cập nhật danh sách gói APT
+# 5. Xử lý PPA không tương thích và cập nhật danh sách gói APT
 # ==============================================================================
-# Chỉ vô hiệu hóa PPA rodsmith/refind nếu nó đang được cấu hình.
-# Không gỡ rEFInd đã cài và không đụng đến các repository khác.
 REFIND_PPA="ppa:rodsmith/refind"
 REFIND_PATTERN="ppa.launchpadcontent.net/rodsmith/refind"
 
 if grep -Rqs "$REFIND_PATTERN" /etc/apt/sources.list /etc/apt/sources.list.d 2>/dev/null; then
     log_info "Phát hiện PPA rodsmith/refind. Đang vô hiệu hóa nguồn PPA không tương thích..."
-
     REFIND_REMOVED=false
 
     if command -v add-apt-repository >/dev/null 2>&1; then
@@ -114,44 +169,31 @@ if grep -Rqs "$REFIND_PATTERN" /etc/apt/sources.list /etc/apt/sources.list.d 2>/
         fi
     fi
 
-    # Dự phòng: vô hiệu hóa đúng nguồn PPA nếu add-apt-repository không xử lý được.
-    # Dùng python3 -c với dấu nháy đơn bên ngoài để tránh lỗi quote của Bash.
     if [ "$REFIND_REMOVED" != true ]; then
         for SOURCE_FILE in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
             [ -f "$SOURCE_FILE" ] || continue
             $SUDO python3 -c '
-import pathlib
-import re
-import sys
-
+import pathlib, re, sys
 path = pathlib.Path(sys.argv[1])
 pattern = sys.argv[2]
 content = path.read_text()
-
 if path.suffix == ".list":
-    output = []
-    for line in content.splitlines():
-        if pattern in line and not line.lstrip().startswith("#"):
-            line = "# disabled by FViewer installer: " + line
-        output.append(line)
-    result = "\n".join(output)
-    if content.endswith("\n"):
-        result += "\n"
+    output = [("# disabled by FViewer installer: " + l) if (pattern in l and not l.lstrip().startswith("#")) else l for l in content.splitlines()]
+    result = "\n".join(output) + ("\n" if content.endswith("\n") else "")
 else:
     blocks = re.split(r"(?m)(?=^\S)", content)
-    for index, block in enumerate(blocks):
+    for idx, block in enumerate(blocks):
         if pattern in block and not re.search(r"(?mi)^Enabled:\s*no\s*$", block):
             block = block.rstrip() + "\nEnabled: no\n"
-        blocks[index] = block
+        blocks[idx] = block
     result = "".join(blocks)
-
 path.write_text(result)
 ' "$SOURCE_FILE" "$REFIND_PATTERN"
         done
     fi
 
     if grep -Rqs "$REFIND_PATTERN" /etc/apt/sources.list /etc/apt/sources.list.d 2>/dev/null; then
-        log_error "Không thể tự động vô hiệu hóa PPA rodsmith/refind. Tiếp tục cập nhật APT và sẽ báo nếu còn lỗi."
+        log_warn "Không thể tự động vô hiệu hóa PPA rodsmith/refind. Tiếp tục cập nhật APT..."
     else
         log_success "Đã vô hiệu hóa PPA rodsmith/refind không tương thích."
     fi
@@ -159,43 +201,34 @@ fi
 
 log_info "Đang cập nhật danh sách gói APT..."
 if ! $SUDO apt-get update -y; then
-    log_error "apt-get update còn lỗi ở repository khác. Tiếp tục thử cài FViewer..."
+    log_warn "apt-get update còn lỗi ở repository khác. Tiếp tục thử cài FViewer..."
 fi
 
+# ==============================================================================
+# 6. Cài đặt gói FViewer và kiểm tra trạng thái
+# ==============================================================================
 log_info "Đang cài đặt FViewer vào hệ thống..."
-
-# Cài trực tiếp file .deb bằng APT để APT tự xử lý dependencies.
 if ! $SUDO apt-get install -y "${TEMP_DEB}"; then
-    log_error "Cài bằng APT chưa thành công. Thử cài package và sửa dependencies..."
-
-    # dpkg có thể báo thiếu dependencies; đây là bước trung gian có chủ đích.
+    log_warn "Cài bằng APT chưa thành công. Thử cài qua dpkg và tự sửa dependencies..."
     $SUDO dpkg -i "${TEMP_DEB}" || true
-
     if ! $SUDO apt-get install -f -y; then
-        log_error "Không thể tự động khắc phục dependencies."
-        log_error "Giữ lại file cài đặt tại: ${TEMP_DEB}"
+        log_error "Không thể tự động khắc phục dependencies. Giữ lại file tại: ${TEMP_DEB}"
         exit 1
     fi
 fi
 
-# Xác nhận package đã được cài ở trạng thái đã giải nén và cấu hình.
 if ! dpkg-query -W -f='${Status}' fviewer 2>/dev/null | grep -q "install ok installed"; then
-    log_error "Không tìm thấy package fviewer ở trạng thái đã cài đặt."
-    log_error "Giữ lại file cài đặt tại: ${TEMP_DEB}"
+    log_error "Không tìm thấy package fviewer ở trạng thái đã cài đặt. Giữ lại file tại: ${TEMP_DEB}"
     exit 1
 fi
 
 # ==============================================================================
-# 5. Cập nhật cache ứng dụng desktop cho Mint (Cinnamon/MATE/XFCE) và Kubuntu (KDE)
+# 7. Làm mới cache ứng dụng & dọn dẹp
 # ==============================================================================
 log_info "Làm mới cơ sở dữ liệu desktop entry và mime..."
 if command -v update-desktop-database &>/dev/null; then
     $SUDO update-desktop-database -q || true
 fi
 
-# ==============================================================================
-# 6. Dọn dẹp file tạm
-# ==============================================================================
 rm -f "${TEMP_DEB}"
-
-log_success "FViewer đã được cài đặt thành công trên hệ thống!"
+log_success "FViewer đã được cài đặt thành công trên ${OS_TYPE^^}!"
