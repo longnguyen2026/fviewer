@@ -265,5 +265,4 @@ fi
 
 rm -f "${TEMP_DEB}"
 log_success "FViewer đã được cài đặt thành công trên ${OS_TYPE^^}!"
-rm -f "${TEMP_DEB}"
-log_success "FViewer đã được cài đặt thành công trên ${OS_TYPE^^}!"
+
