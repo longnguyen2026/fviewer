@@ -223,12 +223,47 @@ if ! dpkg-query -W -f='${Status}' fviewer 2>/dev/null | grep -q "install ok inst
 fi
 
 # ==============================================================================
-# 7. Làm mới cache ứng dụng & dọn dẹp
+# 7. Làm mới cache ứng dụng, icon theme (Mint/Cinnamon & Kubuntu) & dọn dẹp
 # ==============================================================================
-log_info "Làm mới cơ sở dữ liệu desktop entry và mime..."
+log_info "Làm mới cơ sở dữ liệu desktop entry và icon cache..."
+
+# 1. Cập nhật database menu ứng dụng
 if command -v update-desktop-database &>/dev/null; then
-    $SUDO update-desktop-database -q || true
+    $SUDO update-desktop-database -q /usr/share/applications || true
 fi
 
+# 2. Bắt buộc cập nhật GTK icon cache cho hicolor (khắc phục lỗi icon răng cưa trên Linux Mint)
+if command -v gtk-update-icon-cache &>/dev/null; then
+    $SUDO gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
+fi
+
+# 3. Đảm bảo có bản sao icon trong /usr/share/pixmaps để Cinnamon/XFCE/MATE luôn nhận diện được
+DESKTOP_FILE=$(ls /usr/share/applications/*fviewer*.desktop /usr/share/applications/*linuxviewer*.desktop 2>/dev/null | head -n 1 || true)
+if [ -n "$DESKTOP_FILE" ]; then
+    ICON_NAME=$(grep -E '^Icon=' "$DESKTOP_FILE" | head -n 1 | cut -d'=' -f2 | tr -d '[:space:]')
+    if [ -n "$ICON_NAME" ] && [[ "$ICON_NAME" != /* ]]; then
+        FOUND_ICON=$(find /usr/share/icons/hicolor -type f \( -name "${ICON_NAME}.png" -o -name "${ICON_NAME}.svg" \) 2>/dev/null | sort -r | head -n 1 || true)
+        if [ -n "$FOUND_ICON" ]; then
+            EXT="${FOUND_ICON##*.}"
+            $SUDO cp -f "$FOUND_ICON" "/usr/share/pixmaps/${ICON_NAME}.${EXT}" 2>/dev/null || true
+        fi
+    fi
+fi
+
+# 4. Làm mới cache icon của phiên Cinnamon đang chạy (nếu đang thao tác trực tiếp trên Mint)
+if [ "$OS_TYPE" = "mint" ] && [ -z "${SSH_CONNECTION:-}" ]; then
+    TARGET_UI_USER="${LOGIN_USER:-$CURR_USER}"
+    if [ -n "$TARGET_UI_USER" ] && [ "$TARGET_UI_USER" != "root" ]; then
+        TARGET_UID=$(id -u "$TARGET_UI_USER" 2>/dev/null || true)
+        if [ -n "$TARGET_UID" ] && [ -S "/run/user/${TARGET_UID}/bus" ]; then
+            sudo -u "$TARGET_UI_USER" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${TARGET_UID}/bus" \
+                gdbus call --session --dest org.Cinnamon --object-path /org/Cinnamon \
+                --method org.Cinnamon.Eval "Main.themeManager._changeTheme();" >/dev/null 2>&1 || true
+        fi
+    fi
+fi
+
+rm -f "${TEMP_DEB}"
+log_success "FViewer đã được cài đặt thành công trên ${OS_TYPE^^}!"
 rm -f "${TEMP_DEB}"
 log_success "FViewer đã được cài đặt thành công trên ${OS_TYPE^^}!"
