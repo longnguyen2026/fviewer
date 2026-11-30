@@ -98,11 +98,13 @@ if [ "$OS_TYPE" = "mint" ]; then
     fi
 fi
 
+
 # ==============================================================================
 # 2. Kiểm tra quyền thực thi (root hoặc sudo)
 # ==============================================================================
 if [ "$(id -u)" -ne 0 ]; then
     SUDO="sudo"
+    $SUDO -v
 else
     SUDO=""
 fi
@@ -204,7 +206,9 @@ if [ "$IS_INSTALLED" = true ]; then
     fi
 
     log_info "Đang dừng các tiến trình FViewer đang chạy (nếu có)..."
-    $SUDO pkill -f fviewer 2>/dev/null || true
+    # Chỉ diệt đúng binary 'fviewer', tuyệt đối không dùng 'pkill -f' để tránh tự giết script fviewer.sh
+    $SUDO killall -9 fviewer 2>/dev/null || $SUDO pkill -x fviewer 2>/dev/null || true
+   
 
     log_info "Đang gỡ bỏ FViewer khỏi hệ thống..."
     if dpkg-query -W -f='${Status}' fviewer 2>/dev/null | grep -q "install ok"; then
